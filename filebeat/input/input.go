@@ -66,6 +66,8 @@ func init() {
 }
 
 // SetAdaptiveScanHooks 原子替换进程级自适应扫描 hooks，传入零值时恢复使用配置的扫描周期。
+// 替换不会唤醒或重置 Runner 已建立的等待：该等待仍按原周期到期并扫描一次；
+// 扫描完成后，Runner 才重新读取当时最新的一整组 hooks，用于计算下一次等待周期。
 // 该方法不是同步屏障：调用返回时，替换前已被 Runner 取出的旧回调仍可能正在执行，
 // 因此调用方必须保证回调持有的状态可被并发访问，且在旧回调退出前仍然有效。
 func SetAdaptiveScanHooks(hooks AdaptiveScanHooks) {
@@ -213,6 +215,10 @@ func (p *Runner) Start() {
 
 // Run starts scanning through all the file paths and fetch the related files. Start a harvester for each file
 func (p *Runner) Run() {
+	p.run(time.After)
+}
+
+func (p *Runner) run(after func(time.Duration) <-chan time.Time) {
 	// 启动后仍然立即执行首轮扫描，同时记录真实耗时，作为下一轮周期的计算依据。
 	scanStarted := time.Now()
 	p.input.Run()
@@ -232,14 +238,15 @@ func (p *Runner) Run() {
 		default:
 		}
 
-		// 每轮重新读取钩子，使运行中的 Runner 无需重建即可响应配置 Reload。
+		// 每次扫描完成后、建立下一次等待前才读取 hooks。
+		// 因此 Reload 不影响已建立的等待；等待到期扫描完成后，新 hooks 才作用于后续周期。
 		interval := nextScanInterval(p.config.Type, p.AdaptiveScanID(), p.config.ScanFrequency, lastScan)
 		// 前一个 select 只负责在计算前快速退出；这里负责在实际等待期间响应停止信号。
 		select {
 		case <-p.done:
 			logp.Info("input ticker stopped")
 			return
-		case <-time.After(interval):
+		case <-after(interval):
 			logp.Debug("input", "Run input")
 			scanStarted = time.Now()
 			p.input.Run()

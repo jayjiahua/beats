@@ -202,6 +202,108 @@ func TestRunnerUsesMeasuredScanDurationForNextInterval(t *testing.T) {
 	}
 }
 
+func TestRunnerAdaptiveScanHookReloadAffectsOnlyNextWait(t *testing.T) {
+	defer SetAdaptiveScanHooks(AdaptiveScanHooks{})
+
+	type scheduledWait struct {
+		interval time.Duration
+		fire     chan time.Time
+	}
+
+	const (
+		oldInterval = 10 * time.Second
+		newInterval = time.Second
+	)
+	waitForSignal := func(ch <-chan struct{}, failure string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(time.Second):
+			t.Fatal(failure)
+		}
+	}
+	oldHookCalled := make(chan struct{}, 1)
+	newHookCalled := make(chan struct{}, 1)
+	SetAdaptiveScanIntervalFunc(func(uint64, time.Duration, time.Duration) time.Duration {
+		oldHookCalled <- struct{}{}
+		return oldInterval
+	})
+
+	input := &controlledInput{
+		started: make(chan struct{}, 2),
+		release: make(chan struct{}, 2),
+	}
+	waits := make(chan scheduledWait, 2)
+	after := func(interval time.Duration) <-chan time.Time {
+		wait := scheduledWait{
+			interval: interval,
+			fire:     make(chan time.Time, 1),
+		}
+		waits <- wait
+		return wait.fire
+	}
+	runner := &Runner{
+		config: inputConfig{Type: "log", ScanFrequency: time.Hour},
+		input:  input,
+		done:   make(chan struct{}),
+	}
+	finished := make(chan struct{})
+	go func() {
+		runner.run(after)
+		close(finished)
+	}()
+
+	waitForSignal(input.started, "initial scan did not start")
+	input.release <- struct{}{}
+	waitForSignal(oldHookCalled, "old hooks were not called")
+	var oldWait scheduledWait
+	select {
+	case oldWait = <-waits:
+	case <-time.After(time.Second):
+		t.Fatal("old wait was not established")
+	}
+	assert.Equal(t, oldInterval, oldWait.interval)
+
+	SetAdaptiveScanIntervalFunc(func(uint64, time.Duration, time.Duration) time.Duration {
+		newHookCalled <- struct{}{}
+		return newInterval
+	})
+	select {
+	case <-input.started:
+		t.Fatal("replacing hooks must not wake the established wait")
+	case <-newHookCalled:
+		t.Fatal("new hooks must not run before the established wait completes")
+	case <-waits:
+		t.Fatal("replacing hooks must not create a new wait")
+	default:
+	}
+
+	oldWait.fire <- time.Now()
+	waitForSignal(input.started, "scan did not start after old wait completed")
+	select {
+	case <-newHookCalled:
+		t.Fatal("new hooks must run only after the in-flight scan completes")
+	default:
+	}
+	input.release <- struct{}{}
+
+	waitForSignal(newHookCalled, "new hooks were not called after scan completed")
+	var newWait scheduledWait
+	select {
+	case newWait = <-waits:
+	case <-time.After(time.Second):
+		t.Fatal("new wait was not established")
+	}
+	assert.Equal(t, newInterval, newWait.interval)
+
+	close(runner.done)
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("runner did not stop")
+	}
+}
+
 type immediateInput struct{}
 
 func (*immediateInput) Reload() {}
